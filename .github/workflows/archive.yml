@@ -1,0 +1,26 @@
+name: 每日归档老版本到 Releases
+
+on:
+  schedule:
+    # 每天 UTC 01:30 = 北京时间 09:30 自动运行
+    - cron: '30 1 * * *'
+  workflow_dispatch:  # 支持在 Actions 页面手动点击运行
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 运行归档脚本
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+          CF_EMAIL: ${{ secrets.CF_EMAIL }}
+          CF_KV_NS: ${{ secrets.CF_KV_NS }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_REPO: fjvskkr2b8-cmd/MCCS
+          ARCHIVE_KEEP: '3'
+        run: python3 archive.py
