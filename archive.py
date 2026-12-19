@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MCCS 老版本自动归档脚本
+MCCS 文件存放位置双向同步脚本
 - 读 Cloudflare KV 的 meta:releases
-- 找出第 KEEP 个及更早的版本中尚未归档的文件
-- 从 KV 分片拼出完整文件 -> 上传到 GitHub Release (tag=archive)
-- 回写 github_url 到版本记录 -> 删除 KV 分片释放空间
-幂等：已带 github_url 的文件跳过；同名 asset 已存在则复用链接。
+- 对每个文件计算「目标位置」和「当前位置」，不一致则搬迁：
+    目标仓库 / 当前网站 -> 拼接分片上传 GitHub Release，写 github_url，删 KV 分片
+    目标网站 / 当前仓库 -> 从 github_url 下载，按 8MB 分片写回 KV，重建元数据，清 github_url
+- 目标位置：f.storage='web'|'repo' 优先；否则按版本顺序（前 KEEP 个网站，更早的仓库）
+- 幂等：位置一致跳过；asset 同名复用；--dry-run 只打印计划
+环境变量：CF_ACCOUNT_ID / CF_API_KEY / CF_EMAIL / CF_KV_NS / GH_TOKEN(上传仓库需要)
 """
-import os, sys, json, base64, urllib.request, urllib.error, urllib.parse
+import os, sys, json, base64, math, urllib.request, urllib.error, urllib.parse
 
 CF_ACC = os.environ.get('CF_ACCOUNT_ID', '')
 CF_KEY = os.environ.get('CF_API_KEY', '')
@@ -17,7 +19,7 @@ CF_NS = os.environ.get('CF_KV_NS', '')
 GH_TOKEN = os.environ.get('GH_TOKEN', '')
 GH_REPO = os.environ.get('GH_REPO', 'fjvskkr2b8-cmd/MCCS')
 KEEP = int(os.environ.get('ARCHIVE_KEEP', '3'))
-ONLY_FILES = set(x for x in os.environ.get('ONLY_FILES', '').split(',') if x)  # 测试用：只归档这些 fileId
+CHUNK = 8 * 1024 * 1024
 DRY = '--dry-run' in sys.argv
 
 KVBASE = f'https://api.cloudflare.com/client/v4/accounts/{CF_ACC}/storage/kv/namespaces/{CF_NS}'
@@ -32,8 +34,8 @@ def cf_req(method, path, data=None, ctype=None):
     if ctype:
         h['Content-Type'] = ctype
     req = urllib.request.Request(KVBASE + path, data=data, headers=h, method=method)
-    r = urllib.request.urlopen(req, timeout=120)
-    return r.read()
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return r.read()
 
 
 def cf_get_raw(key):
@@ -76,49 +78,26 @@ def cf_list(prefix):
     return keys
 
 
-def gh_req(method, path, data=None, raw=None, host=GH_API):
-    h = dict(GH_H)
-    body = None
-    if raw is not None:
-        body = raw
-        h['Content-Type'] = 'application/octet-stream'
-    elif data is not None:
-        body = json.dumps(data).encode('utf-8')
-        h['Content-Type'] = 'application/json'
-    req = urllib.request.Request(host + path, data=body, headers=h, method=method)
-    r = urllib.request.urlopen(req, timeout=600)
-    out = r.read()
+def gh_req(method, path, data=None):
+    body = json.dumps(data).encode('utf-8') if data is not None else None
+    req = urllib.request.Request(GH_API + path, data=body, headers=GH_H, method=method)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        out = r.read()
     return json.loads(out.decode('utf-8')) if out else None
-
-
-def assemble_file(fid, meta):
-    n = int(meta.get('parts') or 1)
-    is_bin = meta.get('enc') == 'bin'
-    prefix = 'binpart:' if is_bin else 'part:'
-    out = bytearray()
-    for i in range(n):
-        raw = cf_get_raw(f'{prefix}{fid}:{i}')
-        if raw is None:
-            raise RuntimeError(f'分片缺失: {prefix}{fid}:{i}')
-        out += raw if is_bin else base64.b64decode(raw)
-    return bytes(out)
 
 
 def ensure_release():
     try:
-        rel = gh_req('GET', f'/repos/{GH_REPO}/releases/tags/archive')
-        return rel['id']
+        return gh_req('GET', f'/repos/{GH_REPO}/releases/tags/archive')['id']
     except urllib.error.HTTPError:
         rel = gh_req('POST', f'/repos/{GH_REPO}/releases', {
             'tag_name': 'archive', 'name': '历史版本归档',
-            'body': '本站历史版本安装包自动归档（由 GitHub Actions 每日同步）。',
-            'draft': False, 'prerelease': False})
+            'body': '本站历史版本安装包自动归档（由 GitHub Actions 同步）。'})
         return rel['id']
 
 
 def list_assets(rid):
-    assets = {}
-    page = 1
+    assets, page = {}, 1
     while True:
         arr = gh_req('GET', f'/repos/{GH_REPO}/releases/{rid}/assets?per_page=100&page={page}')
         if not arr:
@@ -134,83 +113,162 @@ def upload_asset(rid, name, data):
     h = dict(GH_H)
     h['Content-Type'] = 'application/octet-stream'
     req = urllib.request.Request(url, data=data, headers=h, method='POST')
-    r = urllib.request.urlopen(req, timeout=600)
-    return json.loads(r.read().decode('utf-8'))['browser_download_url']
-
-
-def hard_delete(fid):
-    for prefix in ['part:' + fid + ':', 'binpart:' + fid + ':']:
-        for k in cf_list(prefix):
-            cf_delete(k)
-    cf_delete('file:' + fid)
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return json.loads(r.read().decode('utf-8'))['browser_download_url']
 
 
 def safe_name(name):
     return (name or 'file').replace('/', '_').replace('\\', '_')
 
 
+def hard_delete(fid):
+    for prefix in ('part:' + fid + ':', 'binpart:' + fid + ':'):
+        for k in cf_list(prefix):
+            cf_delete(k)
+    cf_delete('file:' + fid)
+
+
+def file_in_web(fid, meta_hint=None):
+    """判断文件分片是否在网站：file: 元数据存在即视为在网站。"""
+    return cf_get_json('file:' + fid) is not None
+
+
+def assemble_file(fid, meta):
+    n = int(meta.get('parts') or 1)
+    is_bin = meta.get('enc') == 'bin'
+    prefix = 'binpart:' if is_bin else 'part:'
+    out = bytearray()
+    for i in range(n):
+        raw = cf_get_raw(f'{prefix}{fid}:{i}')
+        if raw is None:
+            raise RuntimeError(f'分片缺失: {prefix}{fid}:{i}')
+        out += raw if is_bin else base64.b64decode(raw)
+    return bytes(out)
+
+
+def to_repo(fid, f, rid, assets):
+    """网站 -> 仓库：拼接、上传、写外链、删分片。"""
+    meta = cf_get_json('file:' + fid)
+    if not meta:
+        print(f'    [跳过] {fid} 元数据不存在')
+        return False
+    data = assemble_file(fid, meta)
+    size = int(meta.get('size') or 0)
+    if size and len(data) != size:
+        print(f'    [跳过] {fid} 大小不符 {len(data)} != {size}')
+        return False
+    aname = fid + '__' + safe_name(f.get('name'))
+    url = assets.get(aname)
+    if not url:
+        url = upload_asset(rid, aname, data)
+        assets[aname] = url
+    f['github_url'] = url
+    f['archived'] = True
+    f.pop('archivePending', None)
+    hard_delete(fid)
+    print(f'    已搬到仓库: {url}')
+    return True
+
+
+def to_web(fid, f):
+    """仓库 -> 网站：下载外链、分片写回 KV、重建元数据、清外链。"""
+    url = f.get('github_url')
+    if not url:
+        print(f'    [跳过] {fid} 没有 github_url，无法拉回')
+        return False
+    req = urllib.request.Request(url, headers={'User-Agent': 'mccs-restore'})
+    total = 0
+    idx = 0
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        mime = (resp.headers.get('Content-Type') or 'application/octet-stream').split(';')[0]
+        parts = []
+        buf = bytearray()
+        while True:
+            block = resp.read(1024 * 1024)  # 每次读 1MB，攒够 8MB 写一片
+            if not block:
+                break
+            buf.extend(block)
+            total += len(block)
+            while len(buf) >= CHUNK:
+                chunk = bytes(buf[:CHUNK])
+                del buf[:CHUNK]
+                parts.append(chunk)
+        if buf:
+            parts.append(bytes(buf))
+    declared = int(f.get('size') or 0)
+    if declared and total != declared:
+        print(f'    [中止] {fid} 下载大小不符 {total} != {declared}，未改动本站数据')
+        return False
+    if not DRY:
+        for i, chunk in enumerate(parts):
+            cf_put(f'binpart:{fid}:{i}', chunk)
+        meta = {'id': fid, 'name': f.get('name'), 'size': total, 'mime': mime or 'application/octet-stream',
+                'parts': len(parts), 'enc': 'bin', 'uploadedAt': __import__('datetime').datetime.utcnow().isoformat() + 'Z'}
+        cf_put('file:' + fid, json.dumps(meta, ensure_ascii=False).encode('utf-8'), 'application/json')
+    f.pop('github_url', None)
+    f.pop('archived', None)
+    f.pop('archivePending', None)
+    print(f'    已拉回网站: {total} 字节 / {len(parts)} 片')
+    return True
+
+
 def main():
-    print(f'[{ "DRY-RUN" if DRY else "LIVE" }] 归档脚本启动，保留最新 {KEEP} 个版本')
+    print(f'[{"DRY-RUN" if DRY else "LIVE"}] 存放位置同步启动，默认保留最新 {KEEP} 个版本在本站')
     rels = cf_get_json('meta:releases') or []
     print(f'当前版本数: {len(rels)}')
-
-    pending = []  # (rel_idx, file_idx, file)
-    for ri, rel in enumerate(rels):
-        if not ONLY_FILES and ri < KEEP:
-            continue
-        for fi, f in enumerate(rel.get('files', [])):
-            if ONLY_FILES and f.get('id') not in ONLY_FILES:
-                continue  # 测试模式：只要指定文件
-            if f.get('github_url'):
-                continue  # 已归档
-            pending.append((ri, fi, f))
-
-    if not pending:
-        print('没有待归档的老版本文件，退出。')
+    if not rels:
+        print('无版本，退出。')
         return
 
-    print(f'发现 {len(pending)} 个待归档文件')
+    plans = []  # (ri, fi, fid, f, target, current)
+    for ri, rel in enumerate(rels):
+        for fi, f in enumerate(rel.get('files', [])):
+            fid = f['id']
+            st = f.get('storage')
+            if st in ('web', 'repo'):
+                target = st
+            else:
+                target = 'web' if ri < KEEP else 'repo'
+            in_web = file_in_web(fid, f)
+            current = 'web' if in_web else ('repo' if f.get('github_url') else 'none')
+            if current != target:
+                plans.append((ri, fi, fid, f, target, current))
+
+    if not plans:
+        print('所有文件已在目标位置，无需同步。')
+        return
+    print(f'发现 {len(plans)} 个需要搬迁的文件:')
+    for ri, fi, fid, f, target, current in plans:
+        print(f'  [{f.get("name")}] 当前={current} 目标={target}')
+
+    if DRY:
+        print('dry-run 结束，未改动。')
+        return
+
     rid = None
     assets = {}
-    if not DRY:
+    if any(p[4] == 'repo' for p in plans):
         rid = ensure_release()
         assets = list_assets(rid)
 
     changed = False
-    for ri, fi, f in pending:
-        fid = f['id']
-        meta = cf_get_json('file:' + fid)
-        if not meta:
-            print(f'  [跳过] {fid} 元数据已不存在（可能已被清理）: {f.get("name")}')
-            continue
+    for ri, fi, fid, f, target, current in plans:
         try:
-            data = assemble_file(fid, meta)
+            if target == 'repo' and current == 'web':
+                ok = to_repo(fid, f, rid, assets)
+            elif target == 'web' and current == 'repo':
+                ok = to_web(fid, f)
+            else:
+                print(f'  [跳过] {f.get("name")} 当前={current} 目标={target} 暂不处理')
+                ok = False
+            changed = changed or ok
         except Exception as e:
-            print(f'  [跳过] {fid} 拼接失败: {e}')
-            continue
-        size = int(meta.get('size') or 0)
-        if size and len(data) != size:
-            print(f'  [跳过] {fid} 大小不符 {len(data)} != {size}')
-            continue
-        aname = fid + '__' + safe_name(f.get('name'))
-        print(f'  文件 {f.get("name")} ({len(data)} 字节) -> asset {aname}')
-        if DRY:
-            print('    [dry-run] 校验通过，未上传/未删除')
-            continue
-        url = assets.get(aname)
-        if not url:
-            url = upload_asset(rid, aname, data)
-            assets[aname] = url
-        f['github_url'] = url
-        f['archived'] = True
-        hard_delete(fid)
-        changed = True
-        print(f'    已归档: {url}')
+            print(f'  [失败] {f.get("name")}: {e}')
 
-    if changed and not DRY:
+    if changed:
         cf_put('meta:releases', json.dumps(rels, ensure_ascii=False).encode('utf-8'), 'application/json')
-        print('已回写 meta:releases 并释放 KV 空间。')
-    print('归档完成。')
+        print('已回写 meta:releases。')
+    print('同步完成。')
 
 
 if __name__ == '__main__':
