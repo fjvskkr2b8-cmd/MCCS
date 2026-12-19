@@ -87,8 +87,14 @@ def gh_req(method, path, data=None):
 
 
 def safe_tag(version):
-    """把版本号清洗成合法的 git tag：只留字母数字点横线，其余转横线。"""
-    s = re.sub(r'[^0-9A-Za-z._-]+', '-', str(version or 'ver')).strip('-._')
+    """把版本号清洗成合法的 git tag：只留字母数字点横线，其余转横线。
+    纯中文等场景清洗后若太短，追加短 hash 保证不同版本不冲突。"""
+    v = str(version or 'ver')
+    s = re.sub(r'[^0-9A-Za-z._-]+', '-', v).strip('-._')
+    if len(s) < 3:  # 中文被清空或只剩很短前缀，用 hash 兜底
+        import hashlib
+        h = hashlib.sha1(v.encode('utf-8')).hexdigest()[:8]
+        s = (s + '-' + h).strip('-')
     return s or 'archive'
 
 
