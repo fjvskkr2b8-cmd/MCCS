@@ -17,6 +17,7 @@ CF_NS = os.environ.get('CF_KV_NS', '')
 GH_TOKEN = os.environ.get('GH_TOKEN', '')
 GH_REPO = os.environ.get('GH_REPO', 'fjvskkr2b8-cmd/MCCS')
 KEEP = int(os.environ.get('ARCHIVE_KEEP', '3'))
+ONLY_FILES = set(x for x in os.environ.get('ONLY_FILES', '').split(',') if x)  # 测试用：只归档这些 fileId
 DRY = '--dry-run' in sys.argv
 
 KVBASE = f'https://api.cloudflare.com/client/v4/accounts/{CF_ACC}/storage/kv/namespaces/{CF_NS}'
@@ -155,9 +156,11 @@ def main():
 
     pending = []  # (rel_idx, file_idx, file)
     for ri, rel in enumerate(rels):
-        if ri < KEEP:
+        if not ONLY_FILES and ri < KEEP:
             continue
         for fi, f in enumerate(rel.get('files', [])):
+            if ONLY_FILES and f.get('id') not in ONLY_FILES:
+                continue  # 测试模式：只要指定文件
             if f.get('github_url'):
                 continue  # 已归档
             pending.append((ri, fi, f))
