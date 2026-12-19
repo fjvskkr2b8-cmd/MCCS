@@ -1,4 +1,4 @@
-name: 每日归档老版本到 Releases
+name: 同步文件存放位置（网站/仓库）
 
 on:
   schedule:
@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: 运行归档脚本
+      - name: 同步文件位置（老版本归档 / 指定文件拉回）
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
