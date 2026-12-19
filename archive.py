@@ -89,7 +89,7 @@ def gh_req(method, path, data=None):
 def safe_tag(version):
     """把版本号清洗成合法的 git tag：只留字母数字点横线，其余转横线。"""
     s = re.sub(r'[^0-9A-Za-z._-]+', '-', str(version or 'ver')).strip('-._')
-    return ('v' + s) if s else 'v-archive'
+    return s or 'archive'
 
 
 def ensure_version_release(version, date=''):
