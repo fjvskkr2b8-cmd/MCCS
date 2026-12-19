@@ -10,7 +10,7 @@ MCCS 文件存放位置双向同步脚本
 - 幂等：位置一致跳过；asset 同名复用；--dry-run 只打印计划
 环境变量：CF_ACCOUNT_ID / CF_API_KEY / CF_EMAIL / CF_KV_NS / GH_TOKEN(上传仓库需要)
 """
-import os, sys, json, base64, math, urllib.request, urllib.error, urllib.parse
+import os, sys, json, base64, math, re, urllib.request, urllib.error, urllib.parse
 
 CF_ACC = os.environ.get('CF_ACCOUNT_ID', '')
 CF_KEY = os.environ.get('CF_API_KEY', '')
@@ -86,13 +86,27 @@ def gh_req(method, path, data=None):
     return json.loads(out.decode('utf-8')) if out else None
 
 
-def ensure_release():
+def safe_tag(version):
+    """把版本号清洗成合法的 git tag：只留字母数字点横线，其余转横线。"""
+    s = re.sub(r'[^0-9A-Za-z._-]+', '-', str(version or 'ver')).strip('-._')
+    return ('v' + s) if s else 'v-archive'
+
+
+def ensure_version_release(version, date=''):
+    """每个版本一个独立 Release 帖（tag=清洗版本号，name=版本号），幂等复用。"""
+    tag = safe_tag(version)
     try:
-        return gh_req('GET', f'/repos/{GH_REPO}/releases/tags/archive')['id']
-    except urllib.error.HTTPError:
+        return gh_req('GET', f'/repos/{GH_REPO}/releases/tags/{urllib.parse.quote(tag)}')['id']
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        body = f'本站历史版本 **{version}** 的安装包归档。\n\n- 发布日期：{date or "未知"}\n- 由 GitHub Actions 从本站自动同步，文件按版本分帖存放。'
         rel = gh_req('POST', f'/repos/{GH_REPO}/releases', {
-            'tag_name': 'archive', 'name': '历史版本归档',
-            'body': '本站历史版本安装包自动归档（由 GitHub Actions 同步）。'})
+            'tag_name': tag,
+            'name': str(version),
+            'body': body,
+        })
+        print(f'    新建版本帖: {version} (tag={tag}, id={rel["id"]})')
         return rel['id']
 
 
@@ -245,17 +259,20 @@ def main():
         print('dry-run 结束，未改动。')
         return
 
-    rid = None
-    assets = {}
-    if any(p[4] == 'repo' for p in plans):
-        rid = ensure_release()
-        assets = list_assets(rid)
-
+    # 按版本分别建帖：tag -> (release_id, assets)，同一版本的文件放同一个帖
+    rel_cache = {}
     changed = False
     for ri, fi, fid, f, target, current in plans:
         try:
             if target == 'repo' and current == 'web':
-                ok = to_repo(fid, f, rid, assets)
+                rel = rels[ri]
+                version = rel.get('version') or ('version-' + str(ri))
+                date = rel.get('date') or ''
+                tag = safe_tag(version)
+                if tag not in rel_cache:
+                    rid = ensure_version_release(version, date)
+                    rel_cache[tag] = (rid, list_assets(rid))
+                ok = to_repo(fid, f, rel_cache[tag][0], rel_cache[tag][1])
             elif target == 'web' and current == 'repo':
                 ok = to_web(fid, f)
             else:
